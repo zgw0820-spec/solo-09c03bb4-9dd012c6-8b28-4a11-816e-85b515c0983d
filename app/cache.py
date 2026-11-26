@@ -18,6 +18,15 @@ Semantics implemented here (see README for the operator-facing summary):
 * Entries stay queryable until their (possibly shortened) deadline, so
   queries during the one-second grace still see them.  A positive-TTL
   re-announcement during grace extends the lifetime again.
+* Capacity is enforced once per packet, *after* every record in the packet
+  has been applied (upserts/renewals, goodbyes and flush sweeps included).
+  Eviction therefore compares the deadlines entries actually have once the
+  whole packet is processed -- a record that this packet moved into grace
+  is compared with its shortened grace deadline, not its old TTL deadline.
+  New and existing entries compete in one deadline ordering, earliest
+  deadline first.  The main cache never holds more than ``max_records``
+  entries; the only extra space used while processing a packet is the set
+  of records carried by that packet.
 
 Time is read through an injectable monotonic clock so the one-second rules
 can be tested deterministically.
@@ -46,7 +55,6 @@ from .mdns import (
 )
 
 GRACE_SECONDS = 1.0
-_PURGE_INTERVAL = 0.5
 
 
 @dataclass(frozen=True)
@@ -138,7 +146,6 @@ class Cache:
         self._max_records = max(1, int(max_records))
         self._entries: dict[EntryKey, CacheEntry] = {}
         self._stats = CacheStats()
-        self._next_purge = 0.0
 
     # -- packet level bookkeeping -----------------------------------------
 
@@ -221,7 +228,10 @@ class Cache:
 
             stats.goodbyes_applied += result.goodbyes
             stats.flushes_applied += result.flushed
-            self._maybe_purge(now)
+            # 4. Capacity is enforced only now, once the whole packet has
+            #    been applied: renewals, goodbyes and flush sweeps all feed
+            #    into the deadlines used for eviction.
+            self._enforce_capacity(now)
             return result
 
     def _key_for(self, record: ParsedRecord, segment: str) -> EntryKey:
@@ -249,7 +259,11 @@ class Cache:
             existing.grace_until = None
             existing.source = source
         else:
-            self._ensure_capacity(now)
+            # No capacity check here: the entry is inserted straight into
+            # the main dict (so the whole packet is applied atomically under
+            # the lock) and _enforce_capacity() trims back to the limit once
+            # goodbyes/flushes have been applied too.  The temporary overshoot
+            # is therefore bounded by the number of records in this packet.
             self._entries[key] = CacheEntry(
                 segment=segment,
                 name=record.name,
@@ -301,16 +315,23 @@ class Cache:
         if entry.grace_until is None or until < entry.grace_until:
             entry.grace_until = until
 
-    def _ensure_capacity(self, now: float) -> None:
-        if len(self._entries) < self._max_records:
-            return
+    def _enforce_capacity(self, now: float) -> None:
+        """Bring the cache back to ``max_records`` after a full packet.
+
+        Expired entries (including ones whose grace ran out during this
+        packet) are dropped first for free.  If the cache is still over
+        capacity, the entries with the earliest *current* deadline are
+        evicted.  Because this runs after every upsert, goodbye and flush
+        sweep of the packet, that deadline already reflects grace/renewal
+        changes made by the packet, and newly inserted entries take part in
+        the same ordering as pre-existing ones.
+        """
+
         self._purge(now)
-        if len(self._entries) < self._max_records:
+        excess = len(self._entries) - self._max_records
+        if excess <= 0:
             return
-        excess = len(self._entries) - self._max_records + 1
-        by_deadline = sorted(
-            self._entries.items(), key=lambda item: item[1].deadline()
-        )
+        by_deadline = sorted(self._entries.items(), key=_eviction_order)
         for key, _entry in by_deadline[:excess]:
             del self._entries[key]
             self._stats.entries_evicted += 1
@@ -435,17 +456,19 @@ class Cache:
 
     # -- maintenance -------------------------------------------------------
 
-    def _maybe_purge(self, now: float) -> None:
-        if now >= self._next_purge:
-            self._purge(now)
-            self._next_purge = now + _PURGE_INTERVAL
-
     def _purge(self, now: float) -> None:
         expired = [
             key for key, entry in self._entries.items() if not entry.valid_at(now)
         ]
         for key in expired:
             del self._entries[key]
+
+
+def _eviction_order(item: tuple[EntryKey, CacheEntry]) -> tuple:
+    """Earliest deadline first; the identity key makes the order total."""
+
+    key, entry = item
+    return (entry.deadline(), key.segment, key.name, key.rtype, key.rdata)
 
 
 def _record_view(entry: CacheEntry, now: float) -> RecordView:

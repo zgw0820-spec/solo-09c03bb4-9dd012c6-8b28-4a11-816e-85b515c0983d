@@ -28,7 +28,15 @@ PTR / SRV / A 三类记录，并提供 HTTP 查询接口，把"本段有效"的�
   "TTL=0 + 正 TTL" 冲突时正 TTL 获胜）。
 - **健壮性**：非应答报文（查询）、非 IN class、非 PTR/SRV/A 类型、畸形报文
   都不会污染缓存，并计入 `/api/status` 统计。
-- **定长容量**：缓存超过 `CACHE_MAX_RECORDS` 时按最近到期时间淘汰。
+- **定长容量（按整包处理后的到期时刻淘汰）**：容量淘汰在**一个报文全部处理完
+  之后**才执行一次——续期（upsert）、cache-flush 宽限、告别（goodbye）对到期
+  时刻的修改全部纳入比较。先清理已到期条目，仍超限时把**当前到期时刻最早**的
+  条目删掉，直到回到 `CACHE_MAX_RECORDS`；新插入的条目与旧条目在同一个排序里
+  竞争，并非"新条目强制挤入"。因此进入宽限期的旧 A（剩余约 1 秒）会先于仍然
+  长期有效的 SRV 被淘汰，换地址时打印机不会从发现结果中消失。处理单个报文期间
+  的临时超占只随该报文携带的记录数增长，报文处理完主缓存必不超过上限；整个
+  `ingest()` 在同一把锁内完成，查询只能看到报文处理前或处理完的状态，看不到
+  半成品，未被淘汰的宽限记录在到期前仍可正常查询。
 
 ## 快速开始（Docker Compose）
 
@@ -139,6 +147,7 @@ JOIN_MULTICAST=false python3 -m app.main
 | TTL=0 告别：匹配项最多再留 1s，不新建、不扫兄弟 | `Cache._goodbye()` / `_shorten()` |
 | 宽限期内照常查询、正 TTL 重报续期 | `CacheEntry.deadline()` + `_upsert()` 清除 `grace_until` |
 | 同包 TTL=0 与正 TTL 冲突时正 TTL 获胜 | `Cache.ingest()` 中 `positive_keys` 保护 |
+| 容量按整包处理后的到期时刻淘汰，新老条目同序竞争 | `Cache.ingest()` 末尾统一调用 `_enforce_capacity()`（不在 `_upsert()` 内逐条淘汰） |
 
 时间统一走可注入的单调时钟（`Cache(clock=...)`），因此 1 秒边界可以用
 假时钟精确验证，不受调度抖动影响。
@@ -148,11 +157,12 @@ JOIN_MULTICAST=false python3 -m app.main
 环境：本机 Linux + Python 3.11，依赖版本见 `requirements.txt`。
 **本环境没有 Docker CLI / daemon**，因此 Compose 文件只做了 YAML 解析校验，
 容器内的实际启动未能验证；相同的服务进程已用 `python3 -m app.main` 在本机
-以两路真实 UDP 端口（15353/15354）+ HTTP 启动并完整实测。
+以 Compose 同款环境变量、两路真实 UDP 端口（5353/5354）+ HTTP（8000）启动并
+完整实测，`docker-compose.yml` 的端口映射、健康检查与入口命令保持可直接启动。
 
 ```bash
 $ python3 -m pytest -q
-50 passed
+57 passed
 $ python3 -m pyflakes app scripts tests
 (无输出)
 ```
@@ -166,35 +176,48 @@ $ python3 -m pyflakes app scripts tests
 - 同名实例在两个网段各有不同 IP，A 段告别不影响 B 段；
 - 畸形报文与查询报文不会污染缓存，计数正确。
 
-手工实跑（`scripts/send_packet.py` + `scripts/query.py`）结果：
+容量淘汰修复的回归测试（`tests/test_cache.py`，7 项新增，假时钟精确驱动）：
+
+- `test_full_cache_address_change_evicts_graced_a_not_valid_srv`：复现线上故障
+  的 TTL 几何（SRV TTL 60s 短于 A TTL 300s），满缓存换址时**旧代码淘汰有效
+  SRV、打印机消失；新代码淘汰进入宽限的旧 A、打印机在新地址保持可发现**；
+- 告别/flush 在淘汰前先缩短到期时刻，被宽限的条目最先出局；
+- 短 TTL 新记录与全部旧条目同序竞争，新记录自身到期最早时被淘汰；
+- 单包临时超占只随包内记录数增长，连续多包后主缓存始终等于上限；
+- 未被淘汰的宽限记录在宽限窗口内仍可查询，窗口过后正常消失；
+- 并发读线程在整包处理期间从未观测到超过上限的中间态。
+
+上述前两个关键用例在修复前的旧代码上**确认失败**，修复后全部通过。
+
+满缓存换址 / 短 TTL 新记录的真实链路实跑（脚本独立于仓库，经真实 UDP 发包 +
+HTTP 查询，服务以 `CACHE_MAX_RECORDS=200` 启动）：
 
 ```
-=== 1) 两个网段各自通告 ===
-segment station-a (10.20.1.0/24) _ipp._tcp.local.
-  Back Desk  10.20.1.11:631  remaining=119.536s
-  Front Desk 10.20.1.10:631  remaining=119.476s
-segment station-b (10.20.2.0/24) _ipp._tcp.local.
-  Front Desk 10.20.2.20:631  remaining=119.531s
+=== Scenario 1: full cache, printer changes address ===
+cache filled: 200 entries (limit 200)
+before address change: [('10.20.1.10', 631)]
+after address change:  [('10.20.1.99', 631)]
+  SRV in_grace: False remaining: 58.708
+capacity holds: 200 <= 200; evicted=1; SRV retained, old A gone
+scenario 1 OK
 
-=== 2) 分包刷新（PTR → SRV → A 三个包）===
-三个包到达期间实例始终可查；刷新后
-  Front Desk 10.20.1.10:631  remaining=119.519s
-  PTR remaining=4499.24s / SRV remaining=119.52s / A remaining=119.79s
+=== Scenario 2: short-TTL newcomer in a full cache ===
+newcomer 10.20.99.99 (ttl=5) evicted; cache still 200 entries
+scenario 2 OK
 
-=== 3a) 换地址 10.20.1.10 → 10.20.1.99（A 带 cache-flush）===
-立刻查询：
-  Front Desk 10.20.1.10:631  remaining=0.774s   (A: 0.77s grace)
-  Front Desk 10.20.1.99:631  remaining=109.633s
-1 秒后：
-  Front Desk 10.20.1.99:631  remaining=108.47s
+ALL LIVE CHECKS PASSED
+```
 
-=== 3b) 告别（TTL=0）===
-立刻查询：Back Desk 10.20.1.11:631 remaining=0.83s（PTR/SRV/A 全部 grace）
-1 秒后：Back Desk 已消失，Front Desk 不受影响
+手工实跑（`scripts/send_packet.py` + `scripts/query.py`，默认 10000 上限的
+干净进程）结果：
 
-=== 3c) 同名隔离 ===
-station-a 的 Front Desk 告别后，station-b 的 Front Desk
-（10.20.2.20，remaining≈92s）在宽限期内与宽限期后都保持不变。
+```
+=== 通告 / 双段 / 换址 / 告别 全流程 ===
+station-a 通告 Front Desk 10.20.1.10:631  remaining≈119.6s
+station-b 通告 Front Desk 10.20.2.20:631  remaining≈119.6s
+station-a 换址（flush A）后立即查询：.10 与 .99 同时在列（旧 A 宽限）
+station-b 告别后立即查询：remaining≈0.63s，PTR/SRV/A 全部 grace；1 秒后消失
+/api/services?segment=10.20.1.0%2F24 子网选择器与 /api/segments/.../records 均正常
 ```
 
 ## 项目结构
